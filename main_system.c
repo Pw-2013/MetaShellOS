@@ -6,7 +6,7 @@
  *  Build (Windows, MinGW-w64):
  *    gcc -std=c11 -Wall -Wextra -O2 -o metashell.exe main_system.c
  *
- *  Run options:  --fast (skip animations)  --ascii (no Unicode box drawing)
+ *  Run options:  --fast (skip delays)  --ascii (no Unicode box drawing)
  *                --selftest (run built-in checks)  --help
  *
  *  IMPORTANT: MetaShell is an application that simulates an OS. It has no
@@ -2007,153 +2007,17 @@ static void quote(void)
 
 /* ================= SYSTEM CONTROL ================= */
 
-/* ---- Startup animation: the MetaShellOS wordmark spinning in 3D with a
- * Windows 11 style dot spinner underneath, drawn with ASCII characters ---- */
-
-/* Small internal sine/cosine so the program still needs no libm: a plain
- * `gcc main_system.c` keeps linking nothing extra on every platform. */
-static double msSin(double x)
-{
-    const double PI = 3.14159265358979323846;
-    const double TWO_PI = 6.28318530717958647692;
-    double x2, term, sum;
-    int k;
-
-    k = (int)(x / TWO_PI);
-    x -= (double)k * TWO_PI;                 /* wrap into [-2PI, 2PI] */
-    if (x > PI) x -= TWO_PI;
-    if (x < -PI) x += TWO_PI;
-    if (x > PI / 2.0) x = PI - x;            /* fold into [-PI/2, PI/2] */
-    else if (x < -PI / 2.0) x = -PI - x;
-
-    x2 = x * x;
-    term = x;
-    sum = x;
-    for (k = 1; k <= 8; k++) {
-        term *= -x2 / (double)((2 * k) * (2 * k + 1));
-        sum += term;
-    }
-    return sum;
-}
-static double msCos(double x) { return msSin(x + 1.57079632679489661923); }
-
-#define BOOT_W        72
-#define BOOT_H        20
-#define BOOT_WORD_W   65
-#define BOOT_WORD_H   7
-#define BOOT_FRAMES   84
-#define BOOT_MS       30
-
-/* "MetaShellOS" as a 5x7 pixel font, one character per pixel. */
-static const char *const BOOT_WORD[BOOT_WORD_H] = {
-    "#...#........#................#............##....##....###.......",
-    "##.##........#...........###..#.............#.....#...#...#..###.",
-    "#.#.#..###..####...###..#...#.#.##...###....#.....#...#...#.#...#",
-    "#...#.#...#..#........#.#.....##..#.#...#...#.....#...#...#.#....",
-    "#...#.#####..#.....####..###..#...#.#####...#.....#...#...#..###.",
-    "#...#.#......#.....#...#.....#.#...#.#.......#.....#...#...#.....#",
-    "#...#..###....###..####.####..#...#..###...###...###...###..####."
-};
-
-/* Draw the wordmark turned around its vertical axis, with perspective. */
-static void bootDrawWord(char *cells, double angle)
-{
-    const double cam = 55.0;
-    const double midX = (BOOT_WORD_W - 1) / 2.0, midY = (BOOT_WORD_H - 1) / 2.0;
-    const double cx = (BOOT_W - 1) / 2.0, cy = 6.5;
-    double ca = msCos(angle), sa = msSin(angle);
-    int row, col;
-
-    for (row = 0; row < BOOT_WORD_H; row++) {
-        const char *line = BOOT_WORD[row];
-        int prev = -1;
-        for (col = 0; col < BOOT_WORD_W; col++) {
-            double x, y, z, s;
-            int ix, iy, k;
-            char ch;
-            if (line[col] != '#') { prev = -1; continue; }
-            x = (col - midX) * ca;
-            z = -(col - midX) * sa;
-            y = row - midY;
-            s = cam / (cam + z);                       /* perspective scale */
-            ix = (int)(cx + x * s + 0.5);
-            iy = (int)(cy + y * s + 0.5);
-            if (iy < 0 || iy >= BOOT_H) continue;
-            ch = s >= 1.0 ? '#' : '+';
-            /* Join neighbouring pixels so the turning word stays solid. */
-            if (ix >= 0 && ix < BOOT_W) {
-                for (k = (prev >= 0 && prev < ix ? prev + 1 : ix); k <= ix; k++)
-                    cells[iy * BOOT_W + k] = ch;
-            }
-            prev = ix;
-        }
-    }
-}
-
-/* Windows 11 style spinner: a ring of dots with a bright leading dot. */
-static void bootDrawSpinner(char *cells, int phase)
-{
-    const int dots = 10;
-    const double cx = (BOOT_W - 1) / 2.0, cy = 15.5;
-    int i;
-
-    for (i = 0; i < dots; i++) {
-        double ang = 6.28318530717958647692 * i / dots;
-        int x = (int)(cx + 9.0 * msCos(ang) + 0.5);
-        int y = (int)(cy + 2.5 * msSin(ang) + 0.5);
-        int d = (phase - i + dots * 100) % dots;       /* 0 = leading dot */
-        char c;
-        if (d == 0) c = '@';
-        else if (d == 1) c = 'O';
-        else if (d == 2) c = 'o';
-        else if (d == 3) c = '.';
-        else continue;
-        if (x >= 0 && x < BOOT_W && y >= 0 && y < BOOT_H) cells[y * BOOT_W + x] = c;
-    }
-}
-
-/* Startup screen: the wordmark swings in 3D while the spinner turns, then
- * boot() clears the screen and prints the boot log. Skipped for pipes and
- * --fast runs. */
-static void bootAnimation(void)
-{
-    char cells[BOOT_W * BOOT_H];
-    int f, row, i, pad = 1, width;
-
-    if (!os.tty || !os.vt || os.fast) return;
-    width = termWidth();
-    if (width > BOOT_W) pad = (width - BOOT_W) / 2;
-    clear();
-    for (f = 0; f < BOOT_FRAMES; f++) {
-        for (i = 0; i < BOOT_W * BOOT_H; i++) cells[i] = ' ';
-        bootDrawWord(cells, 0.52 * msSin(f * 0.075));
-        bootDrawSpinner(cells, f / 3);
-        fputs("\033[H", stdout);
-        for (row = 0; row < BOOT_H; row++)
-            printf("%s%*s%.*s%s\n", sty(ST_ACCENT), pad, "", BOOT_W,
-                   cells + row * BOOT_W, sty(ST_RESET));
-        fflush(stdout);
-        delay(BOOT_MS);
-    }
-    clear();
-}
-
+/* Startup screen: a plain logo and boot log, no animation. */
 static void boot(void)
 {
-    int i;
-    bootAnimation();
     clear();
     printLogo();
     printf("\n%s%s META BOOT SEQUENCE %s%s\n", sty(ST_ACCENT), gl->diamond, gl->diamond, sty(ST_RESET));
-    printf("  Initialising secure session handshake...\n"); delay(180);
-    printf("  Scanning local storage "); fflush(stdout);
-    printf("%s[", sty(ST_ACCENT)); for (i = 0; i < 24; i++) { putchar(gl->full[0]); fflush(stdout); delay(25); } printf("]%s\n", sty(ST_RESET));
-    printf("  Mounting user space..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
-    printf("  Loading application registry..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
-    printf("  Starting terminal services..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
-    printf("  Checking persistent notifications..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Initialising secure session handshake...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Mounting user space...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Loading application registry...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Starting terminal services...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
     printf("\n%s%s Welcome back. Your workspace is ready.%s\n", sty(ST_BOLD), gl->ok, sty(ST_RESET));
-    delay(800);
 }
 
 /* Returns 1 if the user confirmed (the main loop then reboots). */
