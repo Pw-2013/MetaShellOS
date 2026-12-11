@@ -71,6 +71,7 @@
 #include <fcntl.h>
 #include <termios.h>
 #include <sys/select.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #define MS_ISATTY(fd) isatty(fd)
 #define MS_MKDIR(p)   mkdir((p), 0755)
@@ -119,6 +120,7 @@ typedef struct {
     char cfgPath[MS_PATH_MAX];
     char todoPath[MS_PATH_MAX];
     int  tty, vt, color, unicode, fast;
+    int  resCols, resRows;        /* requested display size, 0 = automatic */
     char accent[16];
     Style noticeStyle;
     char notice[200];
@@ -455,6 +457,49 @@ static void clear(void)
 static void cursorHome(void)
 {
     if (os.vt) fputs("\033[H", stdout); else clear();
+}
+
+/* Current terminal width in columns, or 0 when it cannot be read. */
+static int termWidth(void)
+{
+#ifdef _WIN32
+    {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
+            return csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    }
+#else
+    {
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+    }
+#endif
+    return 0;
+}
+
+/* Ask the terminal to adopt the configured display size. Terminals that do not
+ * implement the xterm resize request simply keep their own size. */
+static void applyDisplaySize(void)
+{
+    if (!os.tty || os.resCols <= 0 || os.resRows <= 0) return;
+    if (os.vt) {
+        printf("\033[8;%d;%dt", os.resRows, os.resCols);
+        fflush(stdout);
+        return;
+    }
+#ifdef _WIN32
+    {
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+        COORD size;
+        SMALL_RECT win;
+        size.X = (SHORT)os.resCols; size.Y = (SHORT)os.resRows;
+        win.Left = 0; win.Top = 0;
+        win.Right = (SHORT)(os.resCols - 1);
+        win.Bottom = (SHORT)(os.resRows - 1);
+        SetConsoleScreenBufferSize(h, size);
+        SetConsoleWindowInfo(h, TRUE, &win);
+    }
+#endif
 }
 
 /* ---- Notices (status line shown under the next menu) ---- */
@@ -1272,6 +1317,12 @@ static void configLoad(void)
             if (*val && !*end && v >= 1 && v <= 15) os.theme = (int)v; else bad = 1;
         } else if (!strcmp(key, "username")) {
             if (dbNameOk(val)) safeCopy(os.lastUser, sizeof os.lastUser, val); else bad = 1;
+        } else if (!strcmp(key, "resolution")) {
+            long c = 0, r = 0;
+            if (!strcmp(val, "auto")) { os.resCols = os.resRows = 0; }
+            else if (sscanf(val, "%ldx%ld", &c, &r) == 2 && c >= 60 && c <= 300 && r >= 20 && r <= 100) {
+                os.resCols = (int)c; os.resRows = (int)r;
+            } else bad = 1;
         }
     }
     if (ferror(f)) bad = 1;
@@ -1297,6 +1348,8 @@ static int configSave(void)
     f = fopen(tmp, "w");
     if (!f) return -1;
     fprintf(f, "# MetaShell OS settings\nusername=%s\ntheme=%d\n", os.lastUser, os.theme);
+    if (os.resCols > 0 && os.resRows > 0) fprintf(f, "resolution=%dx%d\n", os.resCols, os.resRows);
+    else fprintf(f, "resolution=auto\n");
     if (ferror(f)) { fclose(f); remove(tmp); return -1; }
     if (fclose(f) != 0) { remove(tmp); return -1; }
     if (replaceFile(tmp, os.cfgPath) != 0) { remove(tmp); return -1; }
@@ -1954,7 +2007,8 @@ static void quote(void)
 
 /* ================= SYSTEM CONTROL ================= */
 
-/* ---- Startup animation: a rotating 3D torus drawn with ASCII characters ---- */
+/* ---- Startup animation: the MetaShellOS wordmark spinning in 3D with a
+ * Windows 11 style dot spinner underneath, drawn with ASCII characters ---- */
 
 /* Small internal sine/cosine so the program still needs no libm: a plain
  * `gcc main_system.c` keeps linking nothing extra on every platform. */
@@ -1983,84 +2037,103 @@ static double msSin(double x)
 }
 static double msCos(double x) { return msSin(x + 1.57079632679489661923); }
 
-#define BOOT3D_W       56
-#define BOOT3D_H       18
-#define BOOT3D_FRAMES  62
-#define BOOT3D_MS      34
+#define BOOT_W        72
+#define BOOT_H        20
+#define BOOT_WORD_W   65
+#define BOOT_WORD_H   7
+#define BOOT_FRAMES   84
+#define BOOT_MS       30
 
-/* Render one shaded frame of the torus into a W*H character grid. */
-static void boot3dFrame(double a, double b, char *cells)
+/* "MetaShellOS" as a 5x7 pixel font, one character per pixel. */
+static const char *const BOOT_WORD[BOOT_WORD_H] = {
+    "#...#........#................#............##....##....###.......",
+    "##.##........#...........###..#.............#.....#...#...#..###.",
+    "#.#.#..###..####...###..#...#.#.##...###....#.....#...#...#.#...#",
+    "#...#.#...#..#........#.#.....##..#.#...#...#.....#...#...#.#....",
+    "#...#.#####..#.....####..###..#...#.#####...#.....#...#...#..###.",
+    "#...#.#......#.....#...#.....#.#...#.#.......#.....#...#...#.....#",
+    "#...#..###....###..####.####..#...#..###...###...###...###..####."
+};
+
+/* Draw the wordmark turned around its vertical axis, with perspective. */
+static void bootDrawWord(char *cells, double angle)
 {
-    static const char ramp[] = ".,-~:;=!*#$@";
-    const double TWO_PI = 6.28318530717958647692;
-    const double R1 = 1.0, R2 = 2.2, K2 = 5.0;   /* tube, ring, camera distance */
-    const double scaleX = 32.0, scaleY = 14.0;   /* cells are about twice as tall */
-    const double cx = (BOOT3D_W - 1) / 2.0, cy = (BOOT3D_H - 1) / 2.0;
-    double zbuf[BOOT3D_W * BOOT3D_H];
-    double ca = msCos(a), sa = msSin(a), cb = msCos(b), sb = msSin(b);
-    double theta, phi;
-    int k;
+    const double cam = 55.0;
+    const double midX = (BOOT_WORD_W - 1) / 2.0, midY = (BOOT_WORD_H - 1) / 2.0;
+    const double cx = (BOOT_W - 1) / 2.0, cy = 6.5;
+    double ca = msCos(angle), sa = msSin(angle);
+    int row, col;
 
-    for (k = 0; k < BOOT3D_W * BOOT3D_H; k++) { zbuf[k] = 1e9; cells[k] = ' '; }
-
-    for (theta = 0; theta < TWO_PI; theta += 0.10) {
-        double ct = msCos(theta), st = msSin(theta);
-        for (phi = 0; phi < TWO_PI; phi += 0.045) {
-            double cp = msCos(phi), sp = msSin(phi);
-            double ring = R2 + R1 * cp;
-            double x0 = ring * ct, y0 = ring * st, z0 = R1 * sp;
-            double y1 = y0 * ca - z0 * sa;         /* spin around X ... */
-            double z1 = y0 * sa + z0 * ca;
-            double x2 = x0 * cb - y1 * sb;         /* ... then around Z */
-            double y2 = x0 * sb + y1 * cb;
-            double depth = z1 + K2;
-            int ix, iy, idx;
-
-            if (depth < 0.2) continue;
-            ix = (int)(cx + scaleX * x2 / depth + 0.5);
-            iy = (int)(cy + scaleY * y2 / depth + 0.5);
-            if (ix < 0 || ix >= BOOT3D_W || iy < 0 || iy >= BOOT3D_H) continue;
-            idx = iy * BOOT3D_W + ix;
-            if (depth >= zbuf[idx]) continue;
-            {
-                /* Shade by the rotated surface normal against a fixed light. */
-                double nx0 = cp * ct, ny0 = cp * st, nz0 = sp;
-                double ny1 = ny0 * ca - nz0 * sa;
-                double nz1 = ny0 * sa + nz0 * ca;
-                double nx2 = nx0 * cb - ny1 * sb;
-                double ny2 = nx0 * sb + ny1 * cb;
-                double lum = 0.40 * nx2 - 0.50 * ny2 + 0.75 * nz1;
-                int shade;
-                if (lum < 0) lum = 0;
-                if (lum > 1) lum = 1;
-                lum = 0.28 + 0.72 * lum;   /* ambient floor keeps the body solid */
-                shade = (int)(lum * 11.0 + 0.5);
-                zbuf[idx] = depth;
-                cells[idx] = ramp[shade];
+    for (row = 0; row < BOOT_WORD_H; row++) {
+        const char *line = BOOT_WORD[row];
+        int prev = -1;
+        for (col = 0; col < BOOT_WORD_W; col++) {
+            double x, y, z, s;
+            int ix, iy, k;
+            char ch;
+            if (line[col] != '#') { prev = -1; continue; }
+            x = (col - midX) * ca;
+            z = -(col - midX) * sa;
+            y = row - midY;
+            s = cam / (cam + z);                       /* perspective scale */
+            ix = (int)(cx + x * s + 0.5);
+            iy = (int)(cy + y * s + 0.5);
+            if (iy < 0 || iy >= BOOT_H) continue;
+            ch = s >= 1.0 ? '#' : '+';
+            /* Join neighbouring pixels so the turning word stays solid. */
+            if (ix >= 0 && ix < BOOT_W) {
+                for (k = (prev >= 0 && prev < ix ? prev + 1 : ix); k <= ix; k++)
+                    cells[iy * BOOT_W + k] = ch;
             }
+            prev = ix;
         }
     }
 }
 
-/* Startup screen: the torus spins for a couple of seconds, then boot() clears
- * the screen and prints the boot log. Skipped for pipes and --fast runs. */
-static void boot3dAnimation(void)
+/* Windows 11 style spinner: a ring of dots with a bright leading dot. */
+static void bootDrawSpinner(char *cells, int phase)
 {
-    char cells[BOOT3D_W * BOOT3D_H];
-    int f, row;
+    const int dots = 10;
+    const double cx = (BOOT_W - 1) / 2.0, cy = 15.5;
+    int i;
+
+    for (i = 0; i < dots; i++) {
+        double ang = 6.28318530717958647692 * i / dots;
+        int x = (int)(cx + 9.0 * msCos(ang) + 0.5);
+        int y = (int)(cy + 2.5 * msSin(ang) + 0.5);
+        int d = (phase - i + dots * 100) % dots;       /* 0 = leading dot */
+        char c;
+        if (d == 0) c = '@';
+        else if (d == 1) c = 'O';
+        else if (d == 2) c = 'o';
+        else if (d == 3) c = '.';
+        else continue;
+        if (x >= 0 && x < BOOT_W && y >= 0 && y < BOOT_H) cells[y * BOOT_W + x] = c;
+    }
+}
+
+/* Startup screen: the wordmark swings in 3D while the spinner turns, then
+ * boot() clears the screen and prints the boot log. Skipped for pipes and
+ * --fast runs. */
+static void bootAnimation(void)
+{
+    char cells[BOOT_W * BOOT_H];
+    int f, row, i, pad = 1, width;
 
     if (!os.tty || !os.vt || os.fast) return;
+    width = termWidth();
+    if (width > BOOT_W) pad = (width - BOOT_W) / 2;
     clear();
-    for (f = 0; f < BOOT3D_FRAMES; f++) {
-        boot3dFrame(0.30 + f * 0.11, f * 0.19, cells);
+    for (f = 0; f < BOOT_FRAMES; f++) {
+        for (i = 0; i < BOOT_W * BOOT_H; i++) cells[i] = ' ';
+        bootDrawWord(cells, 0.52 * msSin(f * 0.075));
+        bootDrawSpinner(cells, f / 3);
         fputs("\033[H", stdout);
-        for (row = 0; row < BOOT3D_H; row++)
-            printf("%s  %.*s%s\n", sty(ST_ACCENT), BOOT3D_W, cells + row * BOOT3D_W,
-                   sty(ST_RESET));
-        printf("\n  %s%s  loading MetaShell OS %s%s\n", sty(ST_DIM), gl->bullet,
-               MS_VERSION, sty(ST_RESET));
+        for (row = 0; row < BOOT_H; row++)
+            printf("%s%*s%.*s%s\n", sty(ST_ACCENT), pad, "", BOOT_W,
+                   cells + row * BOOT_W, sty(ST_RESET));
         fflush(stdout);
-        delay(BOOT3D_MS);
+        delay(BOOT_MS);
     }
     clear();
 }
@@ -2068,7 +2141,7 @@ static void boot3dAnimation(void)
 static void boot(void)
 {
     int i;
-    boot3dAnimation();
+    bootAnimation();
     clear();
     printLogo();
     printf("\n%s%s META BOOT SEQUENCE %s%s\n", sty(ST_ACCENT), gl->diamond, gl->diamond, sty(ST_RESET));
@@ -2322,6 +2395,62 @@ static void fileManager(void)
 
 /* ================= SETTINGS ================= */
 
+static void displayLabel(char *out, size_t n)
+{
+    if (os.resCols > 0 && os.resRows > 0) snprintf(out, n, "%d x %d", os.resCols, os.resRows);
+    else safeCopy(out, n, "Auto (terminal size)");
+}
+
+static void displaySettings(void)
+{
+    static const int presets[4][2] = { { 80, 24 }, { 100, 30 }, { 120, 40 }, { 160, 50 } };
+    for (;;) {
+        char l1[96], cur[40];
+        int choice = 0, i;
+        InStatus st;
+        displayLabel(cur, sizeof cur);
+        appHeader("Display Resolution");
+        printf("\n  Current: %s%s%s\n", sty(ST_BOLD), cur, sty(ST_RESET));
+        printf("  %sThe terminal is asked to resize; if it does not support that, it keeps%s\n"
+               "  %sits own size and the setting is still remembered.%s\n\n", sty(ST_DIM), sty(ST_RESET),
+               sty(ST_DIM), sty(ST_RESET));
+        boxTop();
+        menuItem(l1, sizeof l1, 1, "Auto (terminal size)", 26); boxRow(l1);
+        for (i = 0; i < 4; i++) {
+            char lbl[32];
+            snprintf(lbl, sizeof lbl, "%d x %d", presets[i][0], presets[i][1]);
+            menuItem(l1, sizeof l1, i + 2, lbl, 26); boxRow(l1);
+        }
+        menuItem(l1, sizeof l1, 6, "Custom...", 26); boxRow(l1);
+        menuItem(l1, sizeof l1, 7, "Back", 26); boxRow(l1);
+        boxBottom();
+        showNotice();
+        st = readChoice("  Select > ", 1, 7, &choice);
+        if (st == IN_EOF) return;
+        if (st != IN_OK) continue;
+        if (choice == 7) return;
+        if (choice == 1) { os.resCols = 0; os.resRows = 0; }
+        else if (choice <= 5) { os.resCols = presets[choice - 2][0]; os.resRows = presets[choice - 2][1]; }
+        else {
+            char buf[48], *t;
+            long c = 0, r = 0;
+            st = readLine("  Columns x rows (60-300 x 20-100): ", buf, sizeof buf);
+            if (st == IN_EOF) return;
+            if (st != IN_OK) { inputProblem(st, sizeof buf - 1); continue; }
+            t = trim(buf);
+            if ((sscanf(t, "%ld x %ld", &c, &r) != 2 && sscanf(t, "%ldx%ld", &c, &r) != 2) ||
+                c < 60 || c > 300 || r < 20 || r > 100) {
+                setNotice(ST_BAD, "Enter a size like 120x40 (columns 60-300, rows 20-100).");
+                continue;
+            }
+            os.resCols = (int)c; os.resRows = (int)r;
+        }
+        applyDisplaySize();
+        if (configSave() != 0) setNotice(ST_WARN, "Display set for this session, but settings could not be saved: %s", strerror(errno));
+        else setNotice(ST_GOOD, "Display resolution set.");
+    }
+}
+
 static void settings(void)
 {
     for (;;) {
@@ -2330,16 +2459,18 @@ static void settings(void)
         InStatus st;
         appHeader("Settings");
         printf("\n  Username : %s%s%s\n", sty(ST_BOLD), os.user, sty(ST_RESET));
-        printf("  Theme    : %s%d - %s%s\n\n", sty(ST_ACCENT), os.theme, THEME_NAMES[os.theme], sty(ST_RESET));
+        printf("  Theme    : %s%d - %s%s\n", sty(ST_ACCENT), os.theme, THEME_NAMES[os.theme], sty(ST_RESET));
+        { char res[40]; displayLabel(res, sizeof res);
+          printf("  Display  : %s%s%s\n\n", sty(ST_ACCENT), res, sty(ST_RESET)); }
         boxTop();
-        { static const char *items[4] = { "Change Username", "Change Theme Color", "Reset Theme", "Back" };
-          for (i = 0; i < 4; i++) { menuItem(l1, sizeof l1, i + 1, items[i], 24); boxRow(l1); } }
+        { static const char *items[5] = { "Change Username", "Change Theme Color", "Reset Theme", "Display Resolution", "Back" };
+          for (i = 0; i < 5; i++) { menuItem(l1, sizeof l1, i + 1, items[i], 24); boxRow(l1); } }
         boxBottom();
         showNotice();
-        st = readChoice("  Select > ", 1, 4, &choice);
+        st = readChoice("  Select > ", 1, 5, &choice);
         if (st == IN_EOF) return;
         if (st != IN_OK) continue;
-        if (choice == 4) return;
+        if (choice == 5) return;
         if (choice == 1) {
             char nn[64], why[160], *t;
             st = readLine("  New username: ", nn, sizeof nn);
@@ -2370,11 +2501,13 @@ static void settings(void)
             setTheme();
             if (configSave() != 0) setNotice(ST_WARN, "Theme applied, but settings could not be saved: %s", strerror(errno));
             else setNotice(ST_GOOD, "Theme set to %d (%s).", os.theme, THEME_NAMES[os.theme]);
-        } else {
+        } else if (choice == 3) {
             os.theme = DEFAULT_THEME;
             setTheme();
             if (configSave() != 0) setNotice(ST_WARN, "Theme reset, but settings could not be saved: %s", strerror(errno));
             else setNotice(ST_GOOD, "Theme reset to default (%s).", THEME_NAMES[os.theme]);
+        } else {
+            displaySettings();
         }
     }
 }
@@ -5687,6 +5820,7 @@ int main(int argc, char **argv)
     for (;;) {                                       /* one iteration = one power cycle */
         configLoad();
         setTheme();
+        applyDisplaySize();
         boot();
         act = SYS_SHUTDOWN;
         for (;;) {                                   /* login <-> desktop session loop */
