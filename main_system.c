@@ -6,7 +6,7 @@
  *  Build (Windows, MinGW-w64):
  *    gcc -std=c11 -Wall -Wextra -O2 -o metashell.exe main_system.c
  *
- *  Run options:  --fast (skip animations)  --ascii (no Unicode box drawing)
+ *  Run options:  --fast (skip delays)  --ascii (no Unicode box drawing)
  *                --selftest (run built-in checks)  --help
  *
  *  IMPORTANT: MetaShell is an application that simulates an OS. It has no
@@ -71,6 +71,7 @@
 #include <fcntl.h>
 #include <termios.h>
 #include <sys/select.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #define MS_ISATTY(fd) isatty(fd)
 #define MS_MKDIR(p)   mkdir((p), 0755)
@@ -119,6 +120,7 @@ typedef struct {
     char cfgPath[MS_PATH_MAX];
     char todoPath[MS_PATH_MAX];
     int  tty, vt, color, unicode, fast;
+    int  resCols, resRows;        /* requested display size, 0 = automatic */
     char accent[16];
     Style noticeStyle;
     char notice[200];
@@ -455,6 +457,49 @@ static void clear(void)
 static void cursorHome(void)
 {
     if (os.vt) fputs("\033[H", stdout); else clear();
+}
+
+/* Current terminal width in columns, or 0 when it cannot be read. */
+static int termWidth(void)
+{
+#ifdef _WIN32
+    {
+        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
+            return csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    }
+#else
+    {
+        struct winsize ws;
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+    }
+#endif
+    return 0;
+}
+
+/* Ask the terminal to adopt the configured display size. Terminals that do not
+ * implement the xterm resize request simply keep their own size. */
+static void applyDisplaySize(void)
+{
+    if (!os.tty || os.resCols <= 0 || os.resRows <= 0) return;
+    if (os.vt) {
+        printf("\033[8;%d;%dt", os.resRows, os.resCols);
+        fflush(stdout);
+        return;
+    }
+#ifdef _WIN32
+    {
+        HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+        COORD size;
+        SMALL_RECT win;
+        size.X = (SHORT)os.resCols; size.Y = (SHORT)os.resRows;
+        win.Left = 0; win.Top = 0;
+        win.Right = (SHORT)(os.resCols - 1);
+        win.Bottom = (SHORT)(os.resRows - 1);
+        SetConsoleScreenBufferSize(h, size);
+        SetConsoleWindowInfo(h, TRUE, &win);
+    }
+#endif
 }
 
 /* ---- Notices (status line shown under the next menu) ---- */
@@ -1272,6 +1317,12 @@ static void configLoad(void)
             if (*val && !*end && v >= 1 && v <= 15) os.theme = (int)v; else bad = 1;
         } else if (!strcmp(key, "username")) {
             if (dbNameOk(val)) safeCopy(os.lastUser, sizeof os.lastUser, val); else bad = 1;
+        } else if (!strcmp(key, "resolution")) {
+            long c = 0, r = 0;
+            if (!strcmp(val, "auto")) { os.resCols = os.resRows = 0; }
+            else if (sscanf(val, "%ldx%ld", &c, &r) == 2 && c >= 60 && c <= 300 && r >= 20 && r <= 100) {
+                os.resCols = (int)c; os.resRows = (int)r;
+            } else bad = 1;
         }
     }
     if (ferror(f)) bad = 1;
@@ -1297,6 +1348,8 @@ static int configSave(void)
     f = fopen(tmp, "w");
     if (!f) return -1;
     fprintf(f, "# MetaShell OS settings\nusername=%s\ntheme=%d\n", os.lastUser, os.theme);
+    if (os.resCols > 0 && os.resRows > 0) fprintf(f, "resolution=%dx%d\n", os.resCols, os.resRows);
+    else fprintf(f, "resolution=auto\n");
     if (ferror(f)) { fclose(f); remove(tmp); return -1; }
     if (fclose(f) != 0) { remove(tmp); return -1; }
     if (replaceFile(tmp, os.cfgPath) != 0) { remove(tmp); return -1; }
@@ -1954,21 +2007,17 @@ static void quote(void)
 
 /* ================= SYSTEM CONTROL ================= */
 
+/* Startup screen: a plain logo and boot log, no animation. */
 static void boot(void)
 {
-    int i;
     clear();
     printLogo();
     printf("\n%s%s META BOOT SEQUENCE %s%s\n", sty(ST_ACCENT), gl->diamond, gl->diamond, sty(ST_RESET));
-    printf("  Initialising secure session handshake...\n"); delay(180);
-    printf("  Scanning local storage "); fflush(stdout);
-    printf("%s[", sty(ST_ACCENT)); for (i = 0; i < 24; i++) { putchar(gl->full[0]); fflush(stdout); delay(25); } printf("]%s\n", sty(ST_RESET));
-    printf("  Mounting user space..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
-    printf("  Loading application registry..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
-    printf("  Starting terminal services..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
-    printf("  Checking persistent notifications..."); fflush(stdout); delay(180); printf("  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Initialising secure session handshake...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Mounting user space...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Loading application registry...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
+    printf("  Starting terminal services...  %sOK%s\n", sty(ST_GOOD), sty(ST_RESET));
     printf("\n%s%s Welcome back. Your workspace is ready.%s\n", sty(ST_BOLD), gl->ok, sty(ST_RESET));
-    delay(800);
 }
 
 /* Returns 1 if the user confirmed (the main loop then reboots). */
@@ -2210,6 +2259,62 @@ static void fileManager(void)
 
 /* ================= SETTINGS ================= */
 
+static void displayLabel(char *out, size_t n)
+{
+    if (os.resCols > 0 && os.resRows > 0) snprintf(out, n, "%d x %d", os.resCols, os.resRows);
+    else safeCopy(out, n, "Auto (terminal size)");
+}
+
+static void displaySettings(void)
+{
+    static const int presets[4][2] = { { 80, 24 }, { 100, 30 }, { 120, 40 }, { 160, 50 } };
+    for (;;) {
+        char l1[96], cur[40];
+        int choice = 0, i;
+        InStatus st;
+        displayLabel(cur, sizeof cur);
+        appHeader("Display Resolution");
+        printf("\n  Current: %s%s%s\n", sty(ST_BOLD), cur, sty(ST_RESET));
+        printf("  %sThe terminal is asked to resize; if it does not support that, it keeps%s\n"
+               "  %sits own size and the setting is still remembered.%s\n\n", sty(ST_DIM), sty(ST_RESET),
+               sty(ST_DIM), sty(ST_RESET));
+        boxTop();
+        menuItem(l1, sizeof l1, 1, "Auto (terminal size)", 26); boxRow(l1);
+        for (i = 0; i < 4; i++) {
+            char lbl[32];
+            snprintf(lbl, sizeof lbl, "%d x %d", presets[i][0], presets[i][1]);
+            menuItem(l1, sizeof l1, i + 2, lbl, 26); boxRow(l1);
+        }
+        menuItem(l1, sizeof l1, 6, "Custom...", 26); boxRow(l1);
+        menuItem(l1, sizeof l1, 7, "Back", 26); boxRow(l1);
+        boxBottom();
+        showNotice();
+        st = readChoice("  Select > ", 1, 7, &choice);
+        if (st == IN_EOF) return;
+        if (st != IN_OK) continue;
+        if (choice == 7) return;
+        if (choice == 1) { os.resCols = 0; os.resRows = 0; }
+        else if (choice <= 5) { os.resCols = presets[choice - 2][0]; os.resRows = presets[choice - 2][1]; }
+        else {
+            char buf[48], *t;
+            long c = 0, r = 0;
+            st = readLine("  Columns x rows (60-300 x 20-100): ", buf, sizeof buf);
+            if (st == IN_EOF) return;
+            if (st != IN_OK) { inputProblem(st, sizeof buf - 1); continue; }
+            t = trim(buf);
+            if ((sscanf(t, "%ld x %ld", &c, &r) != 2 && sscanf(t, "%ldx%ld", &c, &r) != 2) ||
+                c < 60 || c > 300 || r < 20 || r > 100) {
+                setNotice(ST_BAD, "Enter a size like 120x40 (columns 60-300, rows 20-100).");
+                continue;
+            }
+            os.resCols = (int)c; os.resRows = (int)r;
+        }
+        applyDisplaySize();
+        if (configSave() != 0) setNotice(ST_WARN, "Display set for this session, but settings could not be saved: %s", strerror(errno));
+        else setNotice(ST_GOOD, "Display resolution set.");
+    }
+}
+
 static void settings(void)
 {
     for (;;) {
@@ -2218,16 +2323,18 @@ static void settings(void)
         InStatus st;
         appHeader("Settings");
         printf("\n  Username : %s%s%s\n", sty(ST_BOLD), os.user, sty(ST_RESET));
-        printf("  Theme    : %s%d - %s%s\n\n", sty(ST_ACCENT), os.theme, THEME_NAMES[os.theme], sty(ST_RESET));
+        printf("  Theme    : %s%d - %s%s\n", sty(ST_ACCENT), os.theme, THEME_NAMES[os.theme], sty(ST_RESET));
+        { char res[40]; displayLabel(res, sizeof res);
+          printf("  Display  : %s%s%s\n\n", sty(ST_ACCENT), res, sty(ST_RESET)); }
         boxTop();
-        { static const char *items[4] = { "Change Username", "Change Theme Color", "Reset Theme", "Back" };
-          for (i = 0; i < 4; i++) { menuItem(l1, sizeof l1, i + 1, items[i], 24); boxRow(l1); } }
+        { static const char *items[5] = { "Change Username", "Change Theme Color", "Reset Theme", "Display Resolution", "Back" };
+          for (i = 0; i < 5; i++) { menuItem(l1, sizeof l1, i + 1, items[i], 24); boxRow(l1); } }
         boxBottom();
         showNotice();
-        st = readChoice("  Select > ", 1, 4, &choice);
+        st = readChoice("  Select > ", 1, 5, &choice);
         if (st == IN_EOF) return;
         if (st != IN_OK) continue;
-        if (choice == 4) return;
+        if (choice == 5) return;
         if (choice == 1) {
             char nn[64], why[160], *t;
             st = readLine("  New username: ", nn, sizeof nn);
@@ -2258,11 +2365,13 @@ static void settings(void)
             setTheme();
             if (configSave() != 0) setNotice(ST_WARN, "Theme applied, but settings could not be saved: %s", strerror(errno));
             else setNotice(ST_GOOD, "Theme set to %d (%s).", os.theme, THEME_NAMES[os.theme]);
-        } else {
+        } else if (choice == 3) {
             os.theme = DEFAULT_THEME;
             setTheme();
             if (configSave() != 0) setNotice(ST_WARN, "Theme reset, but settings could not be saved: %s", strerror(errno));
             else setNotice(ST_GOOD, "Theme reset to default (%s).", THEME_NAMES[os.theme]);
+        } else {
+            displaySettings();
         }
     }
 }
@@ -5575,6 +5684,7 @@ int main(int argc, char **argv)
     for (;;) {                                       /* one iteration = one power cycle */
         configLoad();
         setTheme();
+        applyDisplaySize();
         boot();
         act = SYS_SHUTDOWN;
         for (;;) {                                   /* login <-> desktop session loop */
