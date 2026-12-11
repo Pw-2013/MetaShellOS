@@ -1954,9 +1954,121 @@ static void quote(void)
 
 /* ================= SYSTEM CONTROL ================= */
 
+/* ---- Startup animation: a rotating 3D torus drawn with ASCII characters ---- */
+
+/* Small internal sine/cosine so the program still needs no libm: a plain
+ * `gcc main_system.c` keeps linking nothing extra on every platform. */
+static double msSin(double x)
+{
+    const double PI = 3.14159265358979323846;
+    const double TWO_PI = 6.28318530717958647692;
+    double x2, term, sum;
+    int k;
+
+    k = (int)(x / TWO_PI);
+    x -= (double)k * TWO_PI;                 /* wrap into [-2PI, 2PI] */
+    if (x > PI) x -= TWO_PI;
+    if (x < -PI) x += TWO_PI;
+    if (x > PI / 2.0) x = PI - x;            /* fold into [-PI/2, PI/2] */
+    else if (x < -PI / 2.0) x = -PI - x;
+
+    x2 = x * x;
+    term = x;
+    sum = x;
+    for (k = 1; k <= 8; k++) {
+        term *= -x2 / (double)((2 * k) * (2 * k + 1));
+        sum += term;
+    }
+    return sum;
+}
+static double msCos(double x) { return msSin(x + 1.57079632679489661923); }
+
+#define BOOT3D_W       56
+#define BOOT3D_H       18
+#define BOOT3D_FRAMES  62
+#define BOOT3D_MS      34
+
+/* Render one shaded frame of the torus into a W*H character grid. */
+static void boot3dFrame(double a, double b, char *cells)
+{
+    static const char ramp[] = ".,-~:;=!*#$@";
+    const double TWO_PI = 6.28318530717958647692;
+    const double R1 = 1.0, R2 = 2.2, K2 = 5.0;   /* tube, ring, camera distance */
+    const double scaleX = 32.0, scaleY = 14.0;   /* cells are about twice as tall */
+    const double cx = (BOOT3D_W - 1) / 2.0, cy = (BOOT3D_H - 1) / 2.0;
+    double zbuf[BOOT3D_W * BOOT3D_H];
+    double ca = msCos(a), sa = msSin(a), cb = msCos(b), sb = msSin(b);
+    double theta, phi;
+    int k;
+
+    for (k = 0; k < BOOT3D_W * BOOT3D_H; k++) { zbuf[k] = 1e9; cells[k] = ' '; }
+
+    for (theta = 0; theta < TWO_PI; theta += 0.10) {
+        double ct = msCos(theta), st = msSin(theta);
+        for (phi = 0; phi < TWO_PI; phi += 0.045) {
+            double cp = msCos(phi), sp = msSin(phi);
+            double ring = R2 + R1 * cp;
+            double x0 = ring * ct, y0 = ring * st, z0 = R1 * sp;
+            double y1 = y0 * ca - z0 * sa;         /* spin around X ... */
+            double z1 = y0 * sa + z0 * ca;
+            double x2 = x0 * cb - y1 * sb;         /* ... then around Z */
+            double y2 = x0 * sb + y1 * cb;
+            double depth = z1 + K2;
+            int ix, iy, idx;
+
+            if (depth < 0.2) continue;
+            ix = (int)(cx + scaleX * x2 / depth + 0.5);
+            iy = (int)(cy + scaleY * y2 / depth + 0.5);
+            if (ix < 0 || ix >= BOOT3D_W || iy < 0 || iy >= BOOT3D_H) continue;
+            idx = iy * BOOT3D_W + ix;
+            if (depth >= zbuf[idx]) continue;
+            {
+                /* Shade by the rotated surface normal against a fixed light. */
+                double nx0 = cp * ct, ny0 = cp * st, nz0 = sp;
+                double ny1 = ny0 * ca - nz0 * sa;
+                double nz1 = ny0 * sa + nz0 * ca;
+                double nx2 = nx0 * cb - ny1 * sb;
+                double ny2 = nx0 * sb + ny1 * cb;
+                double lum = 0.40 * nx2 - 0.50 * ny2 + 0.75 * nz1;
+                int shade;
+                if (lum < 0) lum = 0;
+                if (lum > 1) lum = 1;
+                lum = 0.28 + 0.72 * lum;   /* ambient floor keeps the body solid */
+                shade = (int)(lum * 11.0 + 0.5);
+                zbuf[idx] = depth;
+                cells[idx] = ramp[shade];
+            }
+        }
+    }
+}
+
+/* Startup screen: the torus spins for a couple of seconds, then boot() clears
+ * the screen and prints the boot log. Skipped for pipes and --fast runs. */
+static void boot3dAnimation(void)
+{
+    char cells[BOOT3D_W * BOOT3D_H];
+    int f, row;
+
+    if (!os.tty || !os.vt || os.fast) return;
+    clear();
+    for (f = 0; f < BOOT3D_FRAMES; f++) {
+        boot3dFrame(0.30 + f * 0.11, f * 0.19, cells);
+        fputs("\033[H", stdout);
+        for (row = 0; row < BOOT3D_H; row++)
+            printf("%s  %.*s%s\n", sty(ST_ACCENT), BOOT3D_W, cells + row * BOOT3D_W,
+                   sty(ST_RESET));
+        printf("\n  %s%s  loading MetaShell OS %s%s\n", sty(ST_DIM), gl->bullet,
+               MS_VERSION, sty(ST_RESET));
+        fflush(stdout);
+        delay(BOOT3D_MS);
+    }
+    clear();
+}
+
 static void boot(void)
 {
     int i;
+    boot3dAnimation();
     clear();
     printLogo();
     printf("\n%s%s META BOOT SEQUENCE %s%s\n", sty(ST_ACCENT), gl->diamond, gl->diamond, sty(ST_RESET));
